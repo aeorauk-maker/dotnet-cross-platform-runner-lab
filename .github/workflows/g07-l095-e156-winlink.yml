@@ -1,0 +1,59 @@
+name: G07 L095 Windows linked path discriminator
+on:
+  push:
+    branches:
+      - g07-l095-e156-winlink-20261128-7c42
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.100
+      - name: Publish safe, invalid, and restored linked paths
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $root = Join-Path $env:RUNNER_TEMP 'g07-l095-e156'
+          New-Item -ItemType Directory -Force $root | Out-Null
+          $project = @'
+          <Project Sdk="Microsoft.NET.Sdk.Web">
+            <PropertyGroup>
+              <TargetFramework>net11.0</TargetFramework>
+              <ImplicitUsings>enable</ImplicitUsings>
+            </PropertyGroup>
+            <ItemGroup>
+              <Content Include="inputs\fixed.js" Link="ALIAS" CopyToOutputDirectory="PreserveNewest" />
+            </ItemGroup>
+          </Project>
+          '@
+          function RunCase([string]$name, [string]$alias) {
+            $dir = Join-Path $root $name
+            New-Item -ItemType Directory -Force (Join-Path $dir 'inputs') | Out-Null
+            [IO.File]::WriteAllText((Join-Path $dir 'inputs/fixed.js'), 'export default 0;')
+            [IO.File]::WriteAllText((Join-Path $dir 'Program.cs'), 'var b=WebApplication.CreateBuilder(args); var a=b.Build(); a.MapStaticAssets(); a.Run();')
+            [IO.File]::WriteAllText((Join-Path $dir 'Probe.csproj'), $project.Replace('ALIAS', $alias))
+            Push-Location $dir
+            try {
+              & dotnet publish .\Probe.csproj -c Release -o (Join-Path $dir 'pub') --nologo -v:q *> (Join-Path $dir 'publish.log')
+              return $LASTEXITCODE
+            }
+            finally { Pop-Location }
+          }
+          $sdk = (& dotnet --version).Trim()
+          if ($sdk -ne '11.0.100') { throw "Unexpected SDK version $sdk" }
+          $safe = RunCase 'safe' 'wwwroot\safe.js'
+          $hostile = RunCase 'hostile' 'wwwroot\foo&lt;bar\qux.js'
+          $restored = RunCase 'restored' 'wwwroot\safe.js'
+          $hashes = @('safe','hostile','restored' | ForEach-Object { (Get-FileHash (Join-Path $root "$_/inputs/fixed.js") -Algorithm SHA256).Hash })
+          $unchanged = (($hashes | Select-Object -Unique).Count -eq 1)
+          $hostileLog = Get-Content (Join-Path $root 'hostile/publish.log') -Raw
+          $codes = [regex]::Matches($hostileLog, '(?:MSB|NETSDK)[0-9]{4}') | ForEach-Object Value | Select-Object -Unique
+          $manifestLabel = [bool](Get-ChildItem (Join-Path $root 'hostile') -Recurse -Filter '*staticwebassets.endpoints.json' -ErrorAction SilentlyContinue | Where-Object { (Get-Content $_.FullName -Raw).Contains('foo<bar') })
+          Write-Output "sdk=$sdk safe=$safe hostile=$hostile restored=$restored body_unchanged=$unchanged manifest_label=$manifestLabel"
+          Write-Output "hostile_error_codes=$($codes -join ',')"
+          Write-Output "hostile_invalid_path=$($hostileLog -match 'illegal characters|invalid characters|The filename, directory name, or volume label syntax is incorrect')"
+          if ($safe -ne 0 -or $restored -ne 0 -or -not $unchanged) { exit 1 }
