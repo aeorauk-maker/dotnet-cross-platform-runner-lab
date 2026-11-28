@@ -1,0 +1,66 @@
+name: G07 L095 exact ZIP clean replay
+on:
+  push:
+    branches:
+      - g07-l095-e161-nomail-20261128-8cf1
+    paths:
+      - .github/workflows/g07-l095-e161.yml
+
+permissions:
+  contents: read
+
+jobs:
+  sealed-replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.100
+      - name: Publish one-run receiver certificate
+        shell: bash
+        run: |
+          set -euo pipefail
+          openssl req -x509 -newkey rsa:3072 -keyout "$RUNNER_TEMP/g07-e161-receiver-key.pem" -out "$RUNNER_TEMP/g07-e161-receiver-cert.pem" -days 1 -nodes -subj /CN=G07-E161-Receiver >/dev/null 2>&1
+          echo '=== BEGIN RECEIVER CERT ==='
+          cat "$RUNNER_TEMP/g07-e161-receiver-cert.pem"
+          echo '=== END RECEIVER CERT ==='
+      - name: Decrypt exact bundle and replay from clean extraction
+        shell: bash
+        run: |
+          set -euo pipefail
+          sealed="$RUNNER_TEMP/g07-l095-e161-zip.cms"
+          found=0
+          for i in $(seq 1 180); do
+            if curl -fsSL --max-time 15 "https://raw.githubusercontent.com/aeorauk-maker/dotnet-cross-platform-runner-lab/g07-l095-e161-nomail-20261128-8cf1/g07-l095-e161-zip.cms?poll=$i" -o "$sealed" 2>/dev/null; then
+              found=1
+              break
+            fi
+            sleep 5
+          done
+          if [ "$found" -ne 1 ]; then echo "Encrypted bundle did not arrive"; exit 1; fi
+          openssl cms -decrypt -binary -inform DER -in "$sealed" -recip "$RUNNER_TEMP/g07-e161-receiver-cert.pem" -inkey "$RUNNER_TEMP/g07-e161-receiver-key.pem" -out "$RUNNER_TEMP/MSRC_G07-L095_PoC.zip" >/dev/null 2>&1
+          printf '%s  %s\n' 'faf3768c5dbbed0d6a37cdae64e08d3b60b6d0cae1fb5c1cab11cc9c97383052' "$RUNNER_TEMP/MSRC_G07-L095_PoC.zip" | sha256sum -c -
+          unzip -tq "$RUNNER_TEMP/MSRC_G07-L095_PoC.zip" >/dev/null
+          mkdir -p "$RUNNER_TEMP/g07-e161-clean"
+          unzip -q "$RUNNER_TEMP/MSRC_G07-L095_PoC.zip" -d "$RUNNER_TEMP/g07-e161-clean"
+          cd "$RUNNER_TEMP/g07-e161-clean/G07-L095-PoC"
+          mkdir -p replay
+          chmod +x ./run.sh
+          export G07_DOTNET="$(command -v dotnet)"
+          export G07_CHROME="$(command -v google-chrome || command -v chromium)"
+          status=0
+          ./run.sh >"$RUNNER_TEMP/g07-e161-private.log" 2>&1 || status=$?
+          tar -czf "$RUNNER_TEMP/g07-e161-results.tgz" -C "$RUNNER_TEMP" g07-e161-private.log -C "$RUNNER_TEMP/g07-e161-clean/G07-L095-PoC" replay
+          openssl cms -encrypt -binary -aes256 -in "$RUNNER_TEMP/g07-e161-results.tgz" -out "$RUNNER_TEMP/g07-e161-results.cms" -outform DER ./evidence-return-cert.pem
+          cp "$RUNNER_TEMP/g07-e161-results.cms" "$GITHUB_WORKSPACE/g07-e161-results.cms"
+          echo "exact_zip_sha256=faf3768c5dbbed0d6a37cdae64e08d3b60b6d0cae1fb5c1cab11cc9c97383052 replay_exit=$status encrypted_evidence_ready=true"
+          exit "$status"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: g07-l095-e161-sealed-replay
+          path: g07-e161-results.cms
+          if-no-files-found: ignore
+          retention-days: 1
